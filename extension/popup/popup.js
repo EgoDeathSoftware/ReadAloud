@@ -155,7 +155,7 @@ btnPage.addEventListener("click", () => {
 });
 
 btnPause.addEventListener("click", () => {
-  const isPaused = btnPause.textContent === "Resume";
+  const isPaused = btnPause.title === "Resume";
   browser.runtime.sendMessage({ type: isPaused ? "resume" : "pause" });
 });
 

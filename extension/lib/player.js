@@ -95,6 +95,9 @@ export function createPlayer({ audioElement, audioContext } = {}) {
     resume() {
       if (phase !== "paused") return;
       phase = "playing";
+      // The browser may have suspended the context during a long pause; a
+      // suspended context stalls the element routed through it.
+      context?.resume().catch(() => {});
       audio.play();
     },
 

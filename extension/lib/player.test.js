@@ -232,4 +232,21 @@ describe("createPlayer audio routing", () => {
 
     expect(audioContext.resume).toHaveBeenCalledTimes(2);
   });
+
+  it("resumes the audio context when resuming from pause", async () => {
+    setupObjectUrls();
+    const audio = fakeAudio();
+    const audioContext = { resume: vi.fn(() => Promise.resolve()) };
+    const player = createPlayer({ audioElement: audio, audioContext });
+
+    const done = player.play(chunks(1));
+    await vi.waitFor(() => expect(audio.play).toHaveBeenCalledTimes(1));
+    player.pause();
+    audioContext.resume.mockClear();
+    player.resume();
+
+    expect(audioContext.resume).toHaveBeenCalledTimes(1);
+    audio.finish();
+    await done;
+  });
 });
