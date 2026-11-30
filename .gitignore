@@ -15,6 +15,7 @@ dist/
 
 # Agent tooling
 .agent/
+.agents/
 .claude/
 
 # Local tooling
