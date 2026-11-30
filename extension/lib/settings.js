@@ -4,11 +4,12 @@ export const TARGET_DIRECT = "direct";
 export const DEFAULT_SETTINGS = Object.freeze({
   ttsTarget: TARGET_BACKEND,
   backendUrl: "http://localhost:9000",
-  directUrl: "http://localhost:9880",
+  directUrl: "https://api.openai.com",
   directApiKey: "",
   directModel: "kokoro",
   defaultVoice: "",
   defaultSpeed: 1.0,
+  highlightEnabled: true,
 });
 
 const KEYS = Object.keys(DEFAULT_SETTINGS);

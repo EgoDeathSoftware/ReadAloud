@@ -102,6 +102,19 @@ header h1 {
   cursor: pointer;
 }
 
+.controls label.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.controls .note {
+  margin: 4px 0 0;
+  font-size: 11px;
+  opacity: 0.7;
+}
+
 .actions {
   display: flex;
   gap: 8px;
@@ -127,6 +140,43 @@ header h1 {
 .actions button:disabled {
   background: #93c5fd;
   cursor: not-allowed;
+}
+
+.reading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.reading-label {
+  color: #666;
+  flex-shrink: 0;
+}
+
+#reading-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+#btn-show-tab {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  color: #1a1a1a;
+  background: #fff;
+}
+
+#btn-show-tab:hover {
+  background: #f1f5f9;
 }
 
 .transport {

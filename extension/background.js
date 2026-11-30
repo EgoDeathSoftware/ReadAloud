@@ -4,7 +4,7 @@ import { chunkCache } from "/lib/chunk-cache.js";
 import { chunkText } from "/lib/chunker.js";
 import { createPlayer } from "/lib/player.js";
 import { sha256Hex } from "/lib/hash.js";
-import { loadSettings } from "/lib/settings.js";
+import { TARGET_DIRECT, loadSettings } from "/lib/settings.js";
 import { isPdfTab, resolvePdfSourceUrl } from "/lib/pdf.js";
 import { findActiveCueIndex } from "/lib/cues.js";
 
@@ -14,10 +14,21 @@ const state = {
   chunksCompleted: 0,
   chunksTotal: 0,
   error: null,
+  tab: null,
 };
 
 const player = createPlayer({});
-let abortController = null;
+
+/**
+ * The read in progress: the tab it came from and the controller that cancels
+ * its requests. Extraction and some synthesis steps can't be aborted, so a
+ * read that was stopped or replaced can resume later. It must not touch shared
+ * state when it does: handleReadRequest checks `isCurrent(read)` after each of
+ * its awaits, and finishRead ignores a read that is no longer current.
+ */
+let session = null;
+
+const READING_BADGE = { text: "▶", color: "#2e7d32" };
 
 const HIGHLIGHT_INTERVAL_MS = 100;
 
@@ -128,6 +139,7 @@ function resetState() {
   state.chunksCompleted = 0;
   state.chunksTotal = 0;
   state.error = null;
+  state.tab = null;
   browser.browserAction.setBadgeText({ text: "" });
 }
 
@@ -150,13 +162,58 @@ function setError(message) {
   broadcastState();
 }
 
+/** Set or clear (`null`) the badge shown while `tab` is the active tab. */
+function badgeTab(tab, text, color) {
+  // Rejects when the tab has just closed, and the badge went with it.
+  browser.browserAction.setBadgeText({ tabId: tab.id, text }).catch(() => {});
+  browser.browserAction.setBadgeBackgroundColor({ tabId: tab.id, color }).catch(() => {});
+}
+
 function stopAll() {
-  abortController?.abort();
-  abortController = null;
+  if (session) {
+    session.controller.abort();
+    badgeTab(session.tab, null, null);
+    session = null;
+  }
   player.stop();
   stopHighlighting();
   resetState();
   broadcastState();
+}
+
+/** Stop whatever is playing and start a read of `tab`. */
+function beginRead(tab) {
+  stopAll();
+  const read = {
+    tab: { id: tab.id, windowId: tab.windowId, title: tab.title || "" },
+    controller: new AbortController(),
+  };
+  session = read;
+  state.tab = read.tab;
+  badgeTab(read.tab, READING_BADGE.text, READING_BADGE.color);
+  return read;
+}
+
+function isCurrent(read) {
+  return read === session;
+}
+
+/** End `read` -- unless it was already stopped or replaced -- with an optional error. */
+function finishRead(read, errorMessage = null) {
+  if (!isCurrent(read)) return;
+  badgeTab(read.tab, null, null);
+  session = null;
+  stopHighlighting();
+  resetState();
+  if (errorMessage) setError(errorMessage);
+  else broadcastState();
+}
+
+async function showReadingTab() {
+  if (!session) return;
+  const { id, windowId } = session.tab;
+  await browser.tabs.update(id, { active: true });
+  await browser.windows.update(windowId, { focused: true });
 }
 
 function blobToBase64(blob) {
@@ -191,34 +248,35 @@ async function buildKnownChunks(text, voice, settings, signal) {
   }
 }
 
-async function handleReadRequest(text, voice, speed, highlightTarget = null) {
-  stopAll();
-
+async function handleReadRequest(read, text, voice, speed, highlightTarget = null) {
   if (!text || text.trim().length === 0) {
-    setError("No text to read");
+    finishRead(read, "No text to read");
     return;
   }
 
   const settings = await loadSettings();
+  if (!isCurrent(read)) return;
   const adapter = pickAdapter(settings);
   const resolvedVoice = voice || settings.defaultVoice;
-  abortController = new AbortController();
+  const { signal } = read.controller;
 
   player.setSpeed(speed || settings.defaultSpeed);
   setPhase("generating");
 
   const knownChunks =
     adapter === backendAdapter
-      ? await buildKnownChunks(text, resolvedVoice, settings, abortController.signal)
+      ? await buildKnownChunks(text, resolvedVoice, settings, signal)
       : [];
+  if (!isCurrent(read)) return;
 
   const generator = adapter.synthesize({
     text,
     voice: resolvedVoice,
     settings,
-    signal: abortController.signal,
+    signal,
     knownChunks,
     onProgress: ({ chunksCompleted, chunksTotal, progress }) => {
+      if (!isCurrent(read)) return;
       state.chunksCompleted = chunksCompleted;
       state.chunksTotal = chunksTotal;
       state.progress = progress;
@@ -228,29 +286,24 @@ async function handleReadRequest(text, voice, speed, highlightTarget = null) {
 
   try {
     setPhase("playing");
-    if (highlightTarget) startHighlighting(highlightTarget);
-    await player.play(highlightTarget ? captureCues(generator) : generator);
-    if (state.phase !== "error") {
-      resetState();
-      broadcastState();
-    }
+    const highlighting = highlightTarget && settings.highlightEnabled;
+    if (highlighting) startHighlighting(highlightTarget);
+    await player.play(highlighting ? captureCues(generator) : generator);
+    finishRead(read);
   } catch (err) {
-    if (err.name === "AbortError") return;
-    setError(err.message);
-  } finally {
-    abortController = null;
-    stopHighlighting();
+    // A stopped read lands here with an AbortError; finishRead ignores it.
+    finishRead(read, err.message);
   }
 }
 
 // Inject Readability.js first (defines the global), then the reader, then ask
 // it to index the page. The word index stays in the tab -- only plain data
 // crosses back.
-async function buildPageIndex(tab, { fromSelection = false } = {}) {
+async function buildPageIndex(tab, scope = "page") {
   await browser.tabs.executeScript(tab.id, { file: "Readability.js" });
   await browser.tabs.executeScript(tab.id, { file: "content-reader.js" });
   const results = await browser.tabs.executeScript(tab.id, {
-    code: `window.__readaloud.buildIndex({ fromSelection: ${fromSelection} })`,
+    code: `window.__readaloud.buildIndex({ scope: "${scope}" })`,
   });
   const article = results && results[0];
   if (!article || (!article.error && (!article.text || article.text.trim().length === 0))) {
@@ -268,50 +321,80 @@ const EXTRACTION_ERROR_MESSAGES = {
 };
 
 async function handleReadPage(tab, voice, speed) {
-  stopAll();
+  const read = beginRead(tab);
+  setPhase("extracting");
 
   if (await isPdfTab(tab.url)) {
-    await handleReadPdf(tab, voice, speed);
+    await handleReadPdf(read, tab, voice, speed);
     return;
   }
-
-  setPhase("extracting");
 
   try {
     const article = await buildPageIndex(tab);
     if (article.error) {
-      setError(EXTRACTION_ERROR_MESSAGES[article.error]);
+      finishRead(read, EXTRACTION_ERROR_MESSAGES[article.error]);
       return;
     }
 
-    await handleReadRequest(article.text, voice, speed, {
+    await handleReadRequest(read, article.text, voice, speed, {
       tabId: tab.id,
       wordOffset: article.startWordIndex,
       wordCount: article.wordCount,
     });
   } catch (err) {
-    setError(`Extraction failed: ${err.message}`);
+    finishRead(read, `Extraction failed: ${err.message}`);
   }
 }
 
 async function handleReadFromHere(tab, voice, speed) {
-  stopAll();
+  const read = beginRead(tab);
   setPhase("extracting");
 
   try {
-    const article = await buildPageIndex(tab, { fromSelection: true });
+    const article = await buildPageIndex(tab, "fromSelection");
     if (article.error) {
-      setError(EXTRACTION_ERROR_MESSAGES[article.error]);
+      finishRead(read, EXTRACTION_ERROR_MESSAGES[article.error]);
       return;
     }
 
-    await handleReadRequest(article.text, voice, speed, {
+    await handleReadRequest(read, article.text, voice, speed, {
       tabId: tab.id,
       wordOffset: article.startWordIndex,
       wordCount: article.wordCount,
     });
   } catch (err) {
-    setError(`Extraction failed: ${err.message}`);
+    finishRead(read, `Extraction failed: ${err.message}`);
+  }
+}
+
+// Highlights the selection when it lies inside the extracted article; a selection the
+// article doesn't cover (or a page with no article) still plays, audio only.
+async function handleReadSelection(tab, voice, speed) {
+  const read = beginRead(tab);
+  setPhase("extracting");
+
+  try {
+    const article = await buildPageIndex(tab, "selection");
+    if (!article.error) {
+      await handleReadRequest(read, article.text, voice, speed, {
+        tabId: tab.id,
+        wordOffset: article.startWordIndex,
+        wordCount: article.wordCount,
+      });
+      return;
+    }
+
+    const results = await browser.tabs.executeScript(tab.id, {
+      code: "window.getSelection().toString();",
+    });
+    const text = results && results[0];
+    if (!text || text.trim().length === 0) {
+      finishRead(read, "No text selected on this page");
+      return;
+    }
+    await handleReadRequest(read, text, voice, speed);
+  } catch (err) {
+    finishRead(read, `Could not read selection: ${err.message}`);
   }
 }
 
@@ -339,18 +422,20 @@ function fetchFileTabBytes(tabId) {
     });
 }
 
-async function handleReadPdf(tab, voice, speed) {
-  setPhase("extracting");
-  abortController = new AbortController();
-  const { signal } = abortController;
+async function handleReadPdf(read, tab, voice, speed) {
+  const { signal } = read.controller;
 
   try {
+    const settings = await loadSettings();
+    if (settings.ttsTarget === TARGET_DIRECT) {
+      throw new Error("PDFs need the ReadAloud backend; switch the TTS target in settings");
+    }
+
     const sourceUrl = resolvePdfSourceUrl(tab.url);
     const pdfBytes = sourceUrl.startsWith("file:")
       ? await fetchFileTabBytes(tab.id)
       : await fetchAsBlob(sourceUrl, signal);
 
-    const settings = await loadSettings();
     const form = new FormData();
     form.append("file", pdfBytes, "document.pdf");
 
@@ -365,14 +450,23 @@ async function handleReadPdf(tab, voice, speed) {
     }
     const { text } = await extractResponse.json();
 
-    await handleReadRequest(text, voice, speed);
+    await handleReadRequest(read, text, voice, speed);
   } catch (err) {
-    if (err.name === "AbortError") return;
-    setError(`Could not read PDF: ${err.message}`);
-  } finally {
-    abortController = null;
+    // A stopped read lands here with an AbortError; finishRead ignores it.
+    finishRead(read, `Could not read PDF: ${err.message}`);
   }
 }
+
+browser.tabs.onRemoved.addListener((tabId) => {
+  if (session?.tab.id === tabId) stopAll();
+});
+
+// Only a new document in the tab's top frame ends the read: history.pushState
+// and #fragment changes fire other webNavigation events and leave the page,
+// and the words being highlighted, in place.
+browser.webNavigation.onCommitted.addListener(({ tabId, frameId }) => {
+  if (frameId === 0 && session?.tab.id === tabId) stopAll();
+});
 
 browser.contextMenus.create({
   id: "readaloud-selection",
@@ -395,7 +489,7 @@ browser.contextMenus.create({
 browser.contextMenus.onClicked.addListener(async (info, tab) => {
   const settings = await loadSettings();
   if (info.menuItemId === "readaloud-selection" && info.selectionText) {
-    handleReadRequest(info.selectionText, settings.defaultVoice, settings.defaultSpeed);
+    handleReadSelection(tab, settings.defaultVoice, settings.defaultSpeed);
   } else if (info.menuItemId === "readaloud-from-here" && info.selectionText && tab.id) {
     handleReadFromHere(tab, settings.defaultVoice, settings.defaultSpeed);
   } else if (info.menuItemId === "readaloud-page" && tab.id) {
@@ -413,17 +507,7 @@ browser.runtime.onMessage.addListener((message) => {
         .query({ active: true, currentWindow: true })
         .then((tabs) => {
           if (!tabs[0]) throw new Error("No active tab");
-          return browser.tabs.executeScript(tabs[0].id, {
-            code: "window.getSelection().toString();",
-          });
-        })
-        .then((results) => {
-          const text = results && results[0];
-          if (!text || text.trim().length === 0) {
-            setError("No text selected on this page");
-            return;
-          }
-          handleReadRequest(text, message.voice, message.speed);
+          handleReadSelection(tabs[0], message.voice, message.speed);
         })
         .catch((err) => setError(`Could not read selection: ${err.message}`));
 
@@ -435,6 +519,15 @@ browser.runtime.onMessage.addListener((message) => {
           handleReadPage(tabs[0], message.voice, message.speed);
         })
         .catch((err) => setError(`Could not read page: ${err.message}`));
+
+    case "readFromHere":
+      return browser.tabs
+        .query({ active: true, currentWindow: true })
+        .then((tabs) => {
+          if (!tabs[0]) throw new Error("No active tab");
+          handleReadFromHere(tabs[0], message.voice, message.speed);
+        })
+        .catch((err) => setError(`Could not read from selection: ${err.message}`));
 
     case "setSpeed":
       player.setSpeed(message.speed);
@@ -457,6 +550,9 @@ browser.runtime.onMessage.addListener((message) => {
     case "skip":
       player.skip(message.seconds);
       return Promise.resolve();
+
+    case "showReadingTab":
+      return showReadingTab();
 
     case "getVoices":
       return loadSettings()
