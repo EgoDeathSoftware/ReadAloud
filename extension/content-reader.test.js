@@ -32,6 +32,21 @@ beforeEach(() => {
   loadScript("content-reader.js");
 });
 
+it("marks the reading title and restores the latest page title", async () => {
+  const receive = browser.runtime.onMessage.addListener.mock.calls[0][0];
+  document.title = "Article";
+  receive({ type: "readaloudTitle", playing: true });
+  receive({ type: "readaloudTitle", playing: true });
+  expect(document.title).toBe("🔊 Article");
+
+  document.title = "Updated article";
+  await Promise.resolve();
+  expect(document.title).toBe("🔊 Updated article");
+
+  receive({ type: "readaloudTitle", playing: false });
+  expect(document.title).toBe("Updated article");
+});
+
 describe("buildIndex", () => {
   it("returns the article text and a word per index entry", () => {
     pageWith(article());

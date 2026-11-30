@@ -134,6 +134,7 @@ export const __testing = {
 };
 
 function resetState() {
+  if (state.phase === "playing") markReadingTitle(false);
   state.phase = "idle";
   state.progress = 0;
   state.chunksCompleted = 0;
@@ -148,8 +149,16 @@ function broadcastState() {
 }
 
 function setPhase(phase) {
+  if ((state.phase === "playing") !== (phase === "playing")) {
+    markReadingTitle(phase === "playing");
+  }
   state.phase = phase;
   broadcastState();
+}
+
+function markReadingTitle(playing) {
+  // The reader script may be unavailable after navigation or in Firefox's PDF viewer.
+  browser.tabs.sendMessage(state.tab.id, { type: "readaloudTitle", playing }).catch(() => {});
 }
 
 /** Sets an error and badges the toolbar icon, since the popup isn't open for

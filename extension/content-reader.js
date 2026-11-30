@@ -303,8 +303,33 @@
     },
   };
 
+  let pageTitle;
+  let markedTitle;
+
+  function markTitle() {
+    if (document.title === markedTitle) return;
+    pageTitle = document.title;
+    markedTitle = pageTitle ? `🔊 ${pageTitle}` : "🔊";
+    document.title = markedTitle;
+  }
+
+  const titleObserver = new MutationObserver(markTitle);
+
+  function setReadingTitle(playing) {
+    if (playing) {
+      markTitle();
+      titleObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
+      return;
+    }
+
+    titleObserver.disconnect();
+    if (document.title === markedTitle) document.title = pageTitle;
+    markedTitle = undefined;
+  }
+
   browser.runtime.onMessage.addListener((message) => {
     if (message.type === "readaloudHighlight") window.__readaloud.highlight(message.index);
     else if (message.type === "readaloudClear") window.__readaloud.clear();
+    else if (message.type === "readaloudTitle") setReadingTitle(message.playing);
   });
 })();

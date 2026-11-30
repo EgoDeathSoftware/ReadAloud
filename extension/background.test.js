@@ -311,6 +311,25 @@ describe("read sessions", () => {
     expect((await getState()).tab).toBeNull();
   });
 
+  it("marks the source tab while playing and clears it on pause and stop", async () => {
+    await startReading();
+    const expectTitle = (playing) => {
+      expect(browser.tabs.sendMessage).toHaveBeenCalledWith(7, {
+        type: "readaloudTitle",
+        playing,
+      });
+      browser.tabs.sendMessage.mockClear();
+    };
+
+    expectTitle(true);
+    await send({ type: "pause" });
+    expectTitle(false);
+    await send({ type: "resume" });
+    expectTitle(true);
+    await send({ type: "stop" });
+    expectTitle(false);
+  });
+
   it("switches to the reading tab on request", async () => {
     await startReading();
 
