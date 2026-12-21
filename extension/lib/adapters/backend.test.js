@@ -53,6 +53,14 @@ describe("pickAdapter", () => {
   });
 });
 
+it("reports a slow backend health check as a timeout", async () => {
+  globalThis.fetch = vi.fn().mockRejectedValue(new DOMException("Slow", "TimeoutError"));
+  const result = await backendAdapter.checkHealth(settings);
+  expect(result.ok).toBe(false);
+  expect(result.detail).toMatch(/timed out/i);
+  expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+});
+
 describe("synthesize", () => {
   it("yields immediately when the job completes synchronously", async () => {
     globalThis.fetch = vi.fn(async (url) => {

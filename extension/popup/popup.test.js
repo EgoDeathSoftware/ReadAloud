@@ -36,12 +36,58 @@ function openPopup(replies = {}) {
 
 const byId = (id) => document.getElementById(id);
 const never = () => new Promise(() => {});
+const update = (state) => {
+  const listener = browser.runtime.onMessage.addListener.mock.calls[0][0];
+  listener({ type: "stateUpdate", state });
+};
 
 beforeEach(() => {
   vi.restoreAllMocks();
 });
 
 describe("popup", () => {
+  it("shows first-chunk progress and allows stop without probing a busy server", async () => {
+    const pending = { ...IDLE, phase: "generating", chunksTotal: 4 };
+    openPopup({ getState: pending });
+    await vi.waitFor(() => expect(byId("progress-text").textContent).toContain("1 of 4"));
+    expect(byId("progress-section").classList.contains("hidden")).toBe(false);
+    expect(byId("transport-section").classList.contains("hidden")).toBe(false);
+    expect(byId("btn-pause").disabled).toBe(true);
+    expect(byId("server-text").textContent).toMatch(/waiting/i);
+    expect(browser.runtime.sendMessage).not.toHaveBeenCalledWith({ type: "healthCheck" });
+    byId("btn-stop").click();
+    expect(browser.runtime.sendMessage).toHaveBeenCalledWith({ type: "stop" });
+  });
+
+  it("ignores an older failed health check once synthesis succeeds", async () => {
+    const probe = Promise.withResolvers();
+    openPopup({ getState: IDLE, healthCheck: probe.promise });
+    await vi.waitFor(() =>
+      expect(browser.runtime.sendMessage).toHaveBeenCalledWith({ type: "healthCheck" }),
+    );
+    update({ ...IDLE, phase: "generating", chunksTotal: 4 });
+    update({ ...IDLE, phase: "playing", chunksCompleted: 1, serverResponded: true });
+    probe.resolve({ status: "unhealthy" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(byId("server-text").textContent).toMatch(/connected/i);
+    expect(byId("btn-pause").disabled).toBe(false);
+  });
+
+  it("checks connectivity after cached playback without claiming a live response", async () => {
+    openPopup({
+      getState: { ...IDLE, phase: "playing", chunksCompleted: 1, serverResponded: false },
+      healthCheck: { status: "unhealthy", detail: "Health check timed out" },
+    });
+    await vi.waitFor(() => expect(byId("server-text").textContent).toMatch(/cached/i));
+    update(IDLE);
+    await vi.waitFor(() => expect(byId("server-text").textContent).toMatch(/timed out/i));
+  });
+
+  it("reports failed checks while idle", async () => {
+    openPopup({ getState: IDLE, healthCheck: { status: "unreachable" } });
+    await vi.waitFor(() => expect(byId("server-text").textContent).toMatch(/unreachable/i));
+  });
+
   it("sends resume when the read is paused", async () => {
     openPopup({ getState: { ...IDLE, phase: "paused" } });
     await vi.waitFor(() => expect(byId("status-text").textContent).toBe("Paused"));

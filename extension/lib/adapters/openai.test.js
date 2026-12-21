@@ -117,6 +117,56 @@ describe("listVoices", () => {
 });
 
 describe("synthesize", () => {
+  it("starts Kokoro with a short request and preserves every word and cue", async () => {
+    const { openaiAdapter } = await import("./openai.js");
+    const text = Array.from({ length: 100 }, (_, i) =>
+      `Sentence ${i} has a few words to read aloud.`,
+    ).join("  \n");
+    const inputs = [];
+    globalThis.fetch = vi.fn(async (_, options) => {
+      inputs.push(JSON.parse(options.body).input);
+      return captionedResponse([]);
+    });
+
+    const stream = synth(openaiAdapter, { text });
+    const first = (await stream.next()).value;
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0].length).toBeLessThanOrEqual(350);
+    expect(inputs[0].endsWith(".")).toBe(true);
+
+    const items = [first, ...(await collect(stream))];
+    expect(inputs[1].length).toBeLessThanOrEqual(500);
+    expect(inputs.some((input) => input.length > 700)).toBe(true);
+    expect(inputs.every((input) => input.length <= 900)).toBe(true);
+    expect(first.total).toBe(items.length);
+    expect(inputs.join(" ").split(/\s+/)).toEqual(text.split(/\s+/));
+    expect(items.flatMap((item) => item.cues.map((cue) => cue.text))).toEqual(text.split(/\s+/));
+  });
+
+  it("keeps the existing request size for other direct models", async () => {
+    const { openaiAdapter } = await import("./openai.js");
+    globalThis.fetch = speechOnlyFetch(async () => blobResponse("audio"));
+    const stream = synth(openaiAdapter, {
+      text: "Words to read. ".repeat(200),
+      settings: { ...settings, directModel: "tts-1" },
+    });
+    expect(await collect(stream)).toHaveLength(1);
+  });
+
+  it("keeps words intact after a short heading and across long sentences", async () => {
+    const { openaiAdapter } = await import("./openai.js");
+    const text = "Title\n\n" + Array.from({ length: 400 }, (_, i) => `word${i}`).join(" ");
+    const inputs = [];
+    globalThis.fetch = speechOnlyFetch(async (_, options) => {
+      inputs.push(JSON.parse(options.body).input);
+      return blobResponse("audio");
+    });
+    await collect(synth(openaiAdapter, { text }));
+    expect(inputs[0].length).toBeGreaterThan(300);
+    expect(inputs[0].length).toBeLessThanOrEqual(320);
+    expect(inputs.join(" ")).toBe(text);
+  });
+
   it("does not re-request a chunk already in the cache", async () => {
     const { openaiAdapter } = await import("./openai.js");
     let calls = 0;
@@ -125,11 +175,15 @@ describe("synthesize", () => {
       return blobResponse("audio");
     });
 
-    await collect(synth(openaiAdapter));
+    const progress = [];
+    const onProgress = (update) => progress.push(update);
+    await collect(synth(openaiAdapter, { onProgress }));
     expect(calls).toBe(1);
+    expect(progress.at(-1).fromCache).toBe(false);
 
-    await collect(synth(openaiAdapter));
+    await collect(synth(openaiAdapter, { onProgress }));
     expect(calls).toBe(1);
+    expect(progress.at(-1).fromCache).toBe(true);
   });
 
   it("caches per voice, so a different voice still requests", async () => {
@@ -174,6 +228,15 @@ describe("synthesize", () => {
   });
 
   describe("checkHealth", () => {
+    it("distinguishes timed out probes from connection failures", async () => {
+      const { openaiAdapter } = await import("./openai.js");
+      globalThis.fetch = vi.fn().mockRejectedValue(new DOMException("Slow", "TimeoutError"));
+      const result = await openaiAdapter.checkHealth(settings);
+      expect(result.ok).toBe(false);
+      expect(result.detail).toMatch(/timed out/i);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    });
+
     function healthFetch(statuses) {
       return vi.fn(async (url) => {
         const path = url.replace(settings.directUrl, "");

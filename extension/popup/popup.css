@@ -217,6 +217,11 @@ header h1 {
   background: #dc2626;
 }
 
+.transport button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .progress-bar {
   width: 100%;
   height: 6px;

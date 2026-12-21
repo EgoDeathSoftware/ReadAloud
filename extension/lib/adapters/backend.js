@@ -56,6 +56,9 @@ export const backendAdapter = {
         ? { ok: true, detail: "Backend and TTS server reachable" }
         : { ok: false, detail: `Backend up, TTS server ${data.tts_server}` };
     } catch (err) {
+      if (err.name === "TimeoutError") {
+        return { ok: false, detail: "Health check timed out. The server may be busy." };
+      }
       return { ok: false, detail: `Backend unreachable: ${err.message}` };
     }
   },

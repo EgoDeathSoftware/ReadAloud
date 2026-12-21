@@ -77,7 +77,7 @@ export function createPlayer({ audioElement, audioContext } = {}) {
       return phase;
     },
 
-    async play(generator) {
+    async play(generator, onStart) {
       abandonCurrent();
       const ownGeneration = generation;
       const isCurrent = () => ownGeneration === generation;
@@ -90,6 +90,7 @@ export function createPlayer({ audioElement, audioContext } = {}) {
           const { value, done } = await pending;
           if (done || !isCurrent()) break;
           chunkIndex = value.index;
+          if (chunkIndex === 0) onStart?.();
           pending = iterator.next();
           await playBlob(value.audio);
         }

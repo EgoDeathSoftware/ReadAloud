@@ -13,6 +13,7 @@ const state = {
   progress: 0,
   chunksCompleted: 0,
   chunksTotal: 0,
+  serverResponded: false,
   error: null,
   tab: null,
 };
@@ -139,6 +140,7 @@ function resetState() {
   state.progress = 0;
   state.chunksCompleted = 0;
   state.chunksTotal = 0;
+  state.serverResponded = false;
   state.error = null;
   state.tab = null;
   browser.browserAction.setBadgeText({ text: "" });
@@ -284,20 +286,23 @@ async function handleReadRequest(read, text, voice, speed, highlightTarget = nul
     settings,
     signal,
     knownChunks,
-    onProgress: ({ chunksCompleted, chunksTotal, progress }) => {
+    onProgress: ({ chunksCompleted, chunksTotal, progress, fromCache }) => {
       if (!isCurrent(read)) return;
       state.chunksCompleted = chunksCompleted;
       state.chunksTotal = chunksTotal;
       state.progress = progress;
-      if (state.phase === "generating" || state.phase === "playing") broadcastState();
+      if (chunksCompleted > 0 && !fromCache) state.serverResponded = true;
+      broadcastState();
     },
   });
 
   try {
-    setPhase("playing");
     const highlighting = highlightTarget && settings.highlightEnabled;
     if (highlighting) startHighlighting(highlightTarget);
-    await player.play(highlighting ? captureCues(generator) : generator);
+    const stream = highlighting ? captureCues(generator) : generator;
+    await player.play(stream, () => {
+      if (isCurrent(read)) setPhase("playing");
+    });
     finishRead(read);
   } catch (err) {
     // A stopped read lands here with an AbortError; finishRead ignores it.
@@ -543,11 +548,13 @@ browser.runtime.onMessage.addListener((message) => {
       return Promise.resolve();
 
     case "pause":
+      if (state.phase !== "playing") return Promise.resolve();
       player.pause();
       if (player.phase === "paused") setPhase("paused");
       return Promise.resolve();
 
     case "resume":
+      if (state.phase !== "paused") return Promise.resolve();
       player.resume();
       if (player.phase === "playing") setPhase("playing");
       return Promise.resolve();

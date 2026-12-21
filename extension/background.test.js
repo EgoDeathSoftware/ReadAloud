@@ -262,6 +262,29 @@ async function startReading(tab = ARTICLE_TAB) {
 }
 
 describe("read sessions", () => {
+  it("waits for playable audio even after the job completes", async () => {
+    await import("/background.js");
+    fakeBackend();
+    const backend = fetch.getMockImplementation();
+    const audio = Promise.withResolvers();
+    fetch.mockImplementation((url, options) =>
+      url.includes("/api/tts/audio/") ? audio.promise : backend(url, options),
+    );
+    serveArticles({ 7: "Hello world" });
+
+    await readPage(ARTICLE_TAB);
+    await vi.waitFor(async () => expect((await getState()).chunksCompleted).toBe(1));
+    expect((await getState()).phase).toBe("generating");
+    expect(audioElements[0].paused).toBe(true);
+    expect(browser.tabs.sendMessage).not.toHaveBeenCalledWith(7, {
+      type: "readaloudTitle", playing: true,
+    });
+
+    audio.resolve({ ok: true, blob: async () => new Blob(["mp3"]) });
+    await waitForPhase("playing");
+    expect(audioElements[0].paused).toBe(false);
+  });
+
   it("reports the tab being read", async () => {
     await startReading();
 

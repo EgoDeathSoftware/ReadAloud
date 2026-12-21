@@ -13,6 +13,35 @@ import { cuesForChunk } from "/lib/reading-cues.js";
 const MAX_INPUT_CHARS = 4000;
 const MAX_ATTEMPTS = 3;
 
+// Captioned audio arrives all at once. Grow the first requests gradually so
+// the player's one-chunk lookahead can keep up on a CPU.
+function kokoroChunks(text) {
+  let remaining = text.trim();
+  const chunks = [];
+  for (const limit of [320, 480, 680]) {
+    if (remaining.length <= limit) break;
+    const end = introBoundary(remaining, limit);
+    chunks.push(remaining.slice(0, end));
+    remaining = remaining.slice(end).trimStart();
+  }
+  return chunks.concat(chunkText(remaining, 900));
+}
+
+// Prefer a sentence or paragraph ending, but avoid a tiny opening chunk
+// when the article starts with a short heading. Keep single words intact.
+function introBoundary(text, limit) {
+  let wordEnd = 0;
+  let sentenceEnd = 0;
+  for (const match of text.matchAll(/\s+/g)) {
+    const index = match.index;
+    if (index > limit) break;
+    wordEnd = index;
+    if (/[.!?]/.test(text[index - 1]) || match[0].includes("\n\n")) sentenceEnd = index;
+  }
+  if (sentenceEnd >= limit / 2) return sentenceEnd;
+  return wordEnd || text.match(/^\S+/)[0].length;
+}
+
 /**
  * Whether this server implements Kokoro-FastAPI's non-OpenAI
  * /dev/captioned_speech. A 404 flips it off for the rest of the session, so
@@ -113,6 +142,7 @@ export const openaiAdapter = {
   },
 
   async checkHealth(settings) {
+    let timedOut = false;
     for (const path of ["/health", "/v1/models"]) {
       try {
         const response = await fetch(`${settings.directUrl}${path}`, {
@@ -123,13 +153,14 @@ export const openaiAdapter = {
           return { ok: false, detail: "Invalid or missing API key" };
         }
         if (response.ok) return { ok: true, detail: `Reachable (${path})` };
-      } catch {
-        // Try the next probe.
+      } catch (err) {
+        if (err.name === "TimeoutError") timedOut = true;
       }
     }
     if (/\/v1$/.test(settings.directUrl)) {
       return { ok: false, detail: "Endpoint URL should not end in /v1" };
     }
+    if (timedOut) return { ok: false, detail: "Health check timed out. The server may be busy." };
     return { ok: false, detail: "TTS server unreachable or not responding on /health or /v1/models" };
   },
 
@@ -158,7 +189,8 @@ export const openaiAdapter = {
 
   async *synthesize({ text, voice: requestedVoice, settings, signal, onProgress }) {
     const voice = requestedVoice || (await this.listVoices(settings))[0].id;
-    const chunks = chunkText(text, MAX_INPUT_CHARS);
+    const model = settings.directModel || "kokoro";
+    const chunks = model === "kokoro" ? kokoroChunks(text) : chunkText(text, MAX_INPUT_CHARS);
     const total = chunks.length;
     onProgress({ chunksCompleted: 0, chunksTotal: total, progress: 0 });
 
@@ -183,6 +215,7 @@ export const openaiAdapter = {
         chunksCompleted: index + 1,
         chunksTotal: total,
         progress: (index + 1) / total,
+        fromCache: Boolean(cached),
       });
       yield { audio, index, total, cues };
     }

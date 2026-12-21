@@ -27,7 +27,7 @@ const serverDot = document.getElementById("server-dot");
 const serverText = document.getElementById("server-text");
 const btnSettings = document.getElementById("btn-settings");
 
-let currentPhase = "idle";
+let currentState = null;
 
 function getVoice() {
   return voiceSelect.value || undefined;
@@ -48,15 +48,12 @@ function renderState(s) {
     error: "Error",
   };
 
-  currentPhase = s.phase;
+  renderServer(s);
+  currentState = s;
   statusText.textContent = phaseLabels[s.phase] || s.phase;
 
-  statusDot.className = "dot";
-  if (s.phase === "idle") statusDot.classList.add("dot-idle");
-  else if (s.phase === "playing") statusDot.classList.add("dot-playing");
-  else if (s.phase === "paused") statusDot.classList.add("dot-active");
-  else if (s.phase === "error") statusDot.classList.add("dot-error");
-  else statusDot.classList.add("dot-active");
+  const dot = ["idle", "playing", "error"].includes(s.phase) ? s.phase : "active";
+  statusDot.className = `dot dot-${dot}`;
 
   const isActive = !["idle", "error"].includes(s.phase);
   btnSelection.disabled = isActive;
@@ -65,29 +62,40 @@ function renderState(s) {
   readingSection.classList.toggle("hidden", !s.tab);
   readingTitle.textContent = s.tab ? s.tab.title || "Untitled tab" : "";
   readingTitle.title = readingTitle.textContent;
-  transportSection.classList.toggle("hidden", s.phase !== "playing" && s.phase !== "paused");
-  btnPause.textContent = s.phase === "paused" ? "▶" : "❚❚";
-  btnPause.title = s.phase === "paused" ? "Resume" : "Pause";
-  btnPause.setAttribute("aria-label", btnPause.title);
-
-  const showProgress =
-    s.chunksTotal > 1 &&
-    ["polling", "playing", "paused"].includes(s.phase);
-  if (showProgress) {
-    progressSection.classList.remove("hidden");
-    const pct = Math.round(s.progress * 100);
-    progressFill.style.width = pct + "%";
-    progressText.textContent =
-      `Chunk ${s.chunksCompleted}/${s.chunksTotal} (${pct}%)`;
-  } else {
-    progressSection.classList.add("hidden");
-  }
+  renderTransport(s.phase);
+  renderProgress(s);
 
   if (s.phase === "error" && s.error) {
     errorSection.classList.remove("hidden");
     errorText.textContent = s.error;
   } else {
     errorSection.classList.add("hidden");
+  }
+}
+
+function renderTransport(phase) {
+  const generating = phase === "generating";
+  transportSection.classList.toggle("hidden", !["generating", "playing", "paused"].includes(phase));
+  btnPause.disabled = generating;
+  btnRewind.disabled = generating;
+  btnForward.disabled = generating;
+  btnPause.textContent = phase === "paused" ? "▶" : "❚❚";
+  btnPause.title = phase === "paused" ? "Resume" : "Pause";
+  btnPause.setAttribute("aria-label", btnPause.title);
+}
+
+function renderProgress(s) {
+  const showProgress = s.chunksTotal > 1 &&
+    ["generating", "polling", "playing", "paused"].includes(s.phase);
+  if (showProgress) {
+    progressSection.classList.remove("hidden");
+    const pct = Math.round(s.progress * 100);
+    progressFill.style.width = pct + "%";
+    progressText.textContent = s.chunksCompleted === 0
+      ? `Preparing chunk 1 of ${s.chunksTotal}`
+      : `${s.chunksCompleted} of ${s.chunksTotal} chunks ready (${pct}%)`;
+  } else {
+    progressSection.classList.add("hidden");
   }
 }
 
@@ -132,18 +140,40 @@ async function loadHighlight() {
   document.getElementById("highlight-note").classList.toggle("hidden", !direct);
 }
 
-async function checkServer() {
-  const { ttsTarget } = await browser.storage.local.get("ttsTarget");
-  const name = ttsTarget === "direct" ? "OpenAI-compatible endpoint" : "ReadAloud backend";
-  let healthy = false;
-  try {
-    const result = await browser.runtime.sendMessage({ type: "healthCheck" });
-    healthy = result?.status === "healthy";
-  } catch (_) {
-    // Treated as unreachable.
+function showServer(dot, text) {
+  serverDot.className = `dot dot-${dot}`;
+  serverText.textContent = text;
+}
+
+// A busy Kokoro can defer health requests until synthesis finishes. Use
+// the read itself as evidence and ignore any earlier probe still in flight.
+let probeId = 0;
+function renderServer(s) {
+  if (s.phase === "idle") {
+    if (currentState?.phase !== "idle" && !currentState?.serverResponded) checkServer();
+    return;
   }
-  serverDot.className = healthy ? "dot dot-connected" : "dot dot-disconnected";
-  serverText.textContent = `${name}: ${healthy ? "connected" : "unreachable"}`;
+  if (s.phase === "error") return checkServer();
+  probeId++;
+  if (s.serverResponded) showServer("connected", "Server connected");
+  else if (s.chunksCompleted > 0) showServer("unknown", "Using cached audio");
+  else showServer("active", "Waiting for audio…");
+}
+
+async function checkServer() {
+  const id = ++probeId;
+  showServer("unknown", "Checking server…");
+  try {
+    const { ttsTarget } = await browser.storage.local.get("ttsTarget");
+    if (id !== probeId) return;
+    const name = ttsTarget === "direct" ? "OpenAI-compatible endpoint" : "ReadAloud backend";
+    const result = await browser.runtime.sendMessage({ type: "healthCheck" });
+    if (id !== probeId) return;
+    if (result?.status === "healthy") showServer("connected", `${name} connected`);
+    else showServer("disconnected", result?.detail || `${name} unreachable`);
+  } catch (err) {
+    if (id === probeId) showServer("unknown", `Health check failed. ${err.message}`);
+  }
 }
 
 speedRange.addEventListener("input", () => {
@@ -189,7 +219,7 @@ btnPage.addEventListener("click", () => {
 });
 
 btnPause.addEventListener("click", () => {
-  browser.runtime.sendMessage({ type: currentPhase === "paused" ? "resume" : "pause" });
+  browser.runtime.sendMessage({ type: currentState?.phase === "paused" ? "resume" : "pause" });
 });
 
 btnShowTab.addEventListener("click", () => {
@@ -220,8 +250,9 @@ browser.runtime.onMessage.addListener((message) => {
 
 // Playback state first: the voice list and server check go over the network
 // and must not hold back the transport controls for a read already playing.
-browser.runtime.sendMessage({ type: "getState" }).then(renderState);
+browser.runtime.sendMessage({ type: "getState" }).then((state) => {
+  if (!currentState) renderState(state);
+});
 loadVoices();
 loadSpeed();
 loadHighlight();
-checkServer();
